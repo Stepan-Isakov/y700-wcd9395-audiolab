@@ -1,0 +1,14 @@
+--- a/sound/soc/qcom/sc8280xp.c
++++ b/sound/soc/qcom/sc8280xp.c
+@@ -147,6 +147,11 @@
+ 		channels->max = 2;
+ 		return 0;
+ 	}
++	if (cpu_dai->id == TX_CODEC_DMA_TX_3) {
++		channels->min = 1;
++		channels->max = 4;
++		return 0;
++	}
+ 	rate->min = rate->max = 48000;
+ 	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
+ 	channels->min = 2;

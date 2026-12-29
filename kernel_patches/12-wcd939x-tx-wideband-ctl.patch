@@ -1,0 +1,10 @@
+--- a/sound/soc/codecs/wcd939x.c
++++ b/sound/soc/codecs/wcd939x.c
+@@ -1918,6 +1918,7 @@
+ 		     wcd939x_tx_mode_get, wcd939x_tx_mode_put),
+ 	SOC_ENUM_EXT("TX3 MODE", tx3_mode_mux_enum,
+ 		     wcd939x_tx_mode_get, wcd939x_tx_mode_put),
++	SOC_SINGLE("TX Wideband Mask", WCD939X_DIGITAL_CDC_REQ_CTL, 2, 15, 0),
+ };
+ 
+ static const struct snd_kcontrol_new adc1_switch[] = {

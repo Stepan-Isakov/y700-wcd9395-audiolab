@@ -1,0 +1,12 @@
+--- a/sound/soc/qcom/qdsp6/q6apm-lpass-dais.c
++++ b/sound/soc/qcom/qdsp6/q6apm-lpass-dais.c
+@@ -367,6 +367,9 @@
+ 	cfg->num_channels = channels;
+ 	audioreach_set_default_channel_mapping(cfg->channel_map, channels);
+ 
++	if (dai->id == TX_CODEC_DMA_TX_3 && cfg->bit_width == 32)
++		cfg->bit_width = 24;
++
+ 	if (dai->id == SECONDARY_MI2S_RX) {
+ 		cfg->bit_width = 32;
+ 		cfg->num_channels = 8;

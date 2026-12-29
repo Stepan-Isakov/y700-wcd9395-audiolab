@@ -1,0 +1,21 @@
+[Unit]
+Description=Lenovo Legion Y700 Gen 3 WCD9395 Hi-Fi, FSA4480 & Hearing-Protection Daemon
+After=sound.target systemd-udev-settle.service
+Wants=sound.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/y700-wcd939x-hifi
+ExecStart=/var/local/bin/y700-wcd939x-hifi
+Restart=on-failure
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+# Keep privileges minimal while allowing /dev/i2c-2 ioctl, hw:0 ALSA cset,
+# and PipeWire runtime control via runuser.
+NoNewPrivileges=no
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

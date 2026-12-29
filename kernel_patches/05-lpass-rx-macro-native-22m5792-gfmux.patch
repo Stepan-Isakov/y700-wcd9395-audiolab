@@ -1,0 +1,164 @@
+--- a/sound/soc/codecs/lpass-rx-macro.c
++++ b/sound/soc/codecs/lpass-rx-macro.c
+@@ -16,9 +16,17 @@
+ #include <sound/tlv.h>
+ #include <linux/of_clk.h>
+ #include <linux/clk-provider.h>
++#include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
+ 
+ #include "lpass-macro-common.h"
+ 
++static bool allow_native_pcm = true;
++module_param(allow_native_pcm, bool, 0644);
++MODULE_PARM_DESC(allow_native_pcm, "Keep HPH PCM path active at 22.5792 MHz native rates");
++
++#define MCLK_FREQ_NATIVE 22579200
++#define SM8650_RX_MCLK_MODE_MUXSEL 0x06bec0d8
++
+ #define CDC_RX_TOP_TOP_CFG0		(0x0000)
+ #define CDC_RX_TOP_SWR_CTRL		(0x0008)
+ #define CDC_RX_TOP_DEBUG		(0x000C)
+@@ -664,6 +672,11 @@
+ 	struct lpass_macro *pds;
+ 	struct regmap *regmap;
+ 	struct clk *mclk;
++	struct clk *mclk_native;
++	void __iomem *rx_clk_muxsel;
++	struct mutex native_clk_lock;
++	bool is_native_on;
++	bool native_clk_active;
+ 	struct clk *npl;
+ 	struct clk *macro;
+ 	struct clk *dcodec;
+@@ -1818,6 +1831,58 @@
+ 	return ret;
+ }
+ 
++static void rx_macro_set_native_clk(struct rx_macro *rx, bool enable)
++{
++	int ret;
++	u32 val;
++
++	if (!rx->mclk_native || !rx->rx_clk_muxsel)
++		return;
++
++	mutex_lock(&rx->native_clk_lock);
++	if (rx->native_clk_active == enable) {
++		mutex_unlock(&rx->native_clk_lock);
++		return;
++	}
++
++	ret = pm_runtime_resume_and_get(rx->dev);
++	if (ret < 0) {
++		dev_err(rx->dev, "native_clk rpm get failed: %d\n", ret);
++		mutex_unlock(&rx->native_clk_lock);
++		return;
++	}
++
++	if (enable) {
++		clk_prepare_enable(rx->mclk);
++		ret = clk_set_rate(rx->mclk_native, MCLK_FREQ_NATIVE);
++		if (ret)
++			dev_warn(rx->dev, "mclk_native set_rate failed: %d\n", ret);
++		ret = clk_prepare_enable(rx->mclk_native);
++		if (ret) {
++			dev_err(rx->dev, "mclk_native enable failed: %d\n", ret);
++			clk_disable_unprepare(rx->mclk);
++			goto out_rpm;
++		}
++		writel(0x1, rx->rx_clk_muxsel);
++		val = readl(rx->rx_clk_muxsel);
++		clk_disable_unprepare(rx->mclk);
++		rx->native_clk_active = true;
++		dev_info(rx->dev, "SM8650 RX MCLK -> 22.5792 MHz (muxsel=0x%x)\n", val);
++	} else {
++		clk_prepare_enable(rx->mclk);
++		writel(0x0, rx->rx_clk_muxsel);
++		val = readl(rx->rx_clk_muxsel);
++		clk_disable_unprepare(rx->mclk_native);
++		clk_disable_unprepare(rx->mclk);
++		rx->native_clk_active = false;
++		dev_info(rx->dev, "SM8650 RX MCLK -> 19.2 MHz (muxsel=0x%x)\n", val);
++	}
++
++out_rpm:
++	pm_runtime_put_autosuspend(rx->dev);
++	mutex_unlock(&rx->native_clk_lock);
++}
++
+ static int rx_macro_hw_params(struct snd_pcm_substream *substream,
+ 			      struct snd_pcm_hw_params *params,
+ 			      struct snd_soc_dai *dai)
+@@ -1827,15 +1892,21 @@
+ 	int ret;
+ 
+ 	switch (substream->stream) {
+-	case SNDRV_PCM_STREAM_PLAYBACK:
+-		ret = rx_macro_set_interpolator_rate(dai, params_rate(params));
++	case SNDRV_PCM_STREAM_PLAYBACK: {
++		u32 rate = params_rate(params);
++		bool want_native = (rate == 44100 || rate == 88200 ||
++				    rate == 176400 || rate == 352800);
++		rx->is_native_on = want_native;
++		rx_macro_set_native_clk(rx, want_native);
++		ret = rx_macro_set_interpolator_rate(dai, rate);
+ 		if (ret) {
+ 			dev_err(component->dev, "%s: cannot set sample rate: %u\n",
+-				__func__, params_rate(params));
++				__func__, rate);
+ 			return ret;
+ 		}
+ 		rx->bit_width[dai->id] = params_width(params);
+ 		break;
++	}
+ 	default:
+ 		break;
+ 	}
+@@ -2086,6 +2157,8 @@
+ 		break;
+ 	case SND_SOC_DAPM_POST_PMD:
+ 		rx_macro_mclk_enable(rx, false);
++		rx->is_native_on = false;
++		rx_macro_set_native_clk(rx, false);
+ 		break;
+ 	default:
+ 		dev_err(component->dev, "%s: invalid DAPM event %d\n", __func__, event);
+@@ -2758,7 +2831,7 @@
+ 			}
+ 			rx_macro_config_classh(component, rx, interp_idx, event);
+ 			/* select PCM path over SoundWire (swr clk 9.6 MHz) */
+-			if (rx->is_pcm_enabled && interp_idx != INTERP_AUX) {
++			if (rx->is_pcm_enabled && (!rx->is_native_on || allow_native_pcm) && interp_idx != INTERP_AUX) {
+ 				if (rx->pcm_select_users++ == 0)
+ 					snd_soc_component_update_bits(component,
+ 							CDC_RX_TOP_SWR_CTRL,
+@@ -3834,10 +3907,29 @@
+ 	if (IS_ERR(rx->dcodec))
+ 		return dev_err_probe(dev, PTR_ERR(rx->dcodec), "unable to get dcodec clock\n");
+ 
++	mutex_init(&rx->native_clk_lock);
++
+ 	rx->mclk = devm_clk_get(dev, "mclk");
+ 	if (IS_ERR(rx->mclk))
+ 		return dev_err_probe(dev, PTR_ERR(rx->mclk), "unable to get mclk clock\n");
+ 
++	if (of_device_is_compatible(dev->of_node, "qcom,sm8650-lpass-rx-macro")) {
++		struct of_phandle_args clkspec;
++		if (of_parse_phandle_with_args(dev->of_node, "clocks", "#clock-cells", 0, &clkspec) == 0) {
++			clkspec.args[0] = LPASS_CLK_ID_RX_CORE_MCLK;
++			clkspec.args[1] = LPASS_CLK_ATTRIBUTE_COUPLE_NO;
++			rx->mclk_native = of_clk_get_from_provider(&clkspec);
++			of_node_put(clkspec.np);
++			if (IS_ERR(rx->mclk_native)) {
++				dev_warn(dev, "failed to get LPASS_CLK_ID_RX_CORE_MCLK: %ld\n", PTR_ERR(rx->mclk_native));
++				rx->mclk_native = NULL;
++			} else {
++				rx->rx_clk_muxsel = devm_ioremap(dev, SM8650_RX_MCLK_MODE_MUXSEL, 4);
++				dev_info(dev, "SM8650 native 22.5792 MHz clock & GFMux (0x%x) ready\n", SM8650_RX_MCLK_MODE_MUXSEL);
++			}
++		}
++	}
++
+ 	if (flags & LPASS_MACRO_FLAG_HAS_NPL_CLOCK) {
+ 		rx->npl = devm_clk_get(dev, "npl");
+ 		if (IS_ERR(rx->npl))

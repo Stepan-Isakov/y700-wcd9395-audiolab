@@ -1,0 +1,58 @@
+--- a/sound/soc/codecs/wcd939x.c
++++ b/sound/soc/codecs/wcd939x.c
+@@ -213,6 +213,7 @@
+ 	bool comp1_enable;
+ 	bool comp2_enable;
+ 	bool hph_pcm_enabled;
++	bool is_native_clk;
+ 	unsigned int version;
+ 	bool ldoh;
+ };
+@@ -636,8 +637,8 @@
+ 
+ 	/* crosstalk enable for L and R */
+ 	snd_soc_component_write(component, WCD939X_RX_TOP_PATH_CFG2, 0x0f);
+-	/* DC droop coefficient for 9.6 MHz RX clock */
+-	snd_soc_component_write(component, cfg1, 0x03);
++	/* DC droop coefficient: 0x02 for 11.2896 MHz, 0x03 for 9.6 MHz */
++	snd_soc_component_write(component, cfg1, wcd939x->is_native_clk ? 0x02 : 0x03);
+ 	/* delay zero-notch enable, then interpolator enable (stock order) */
+ 	if (hphr) {
+ 		snd_soc_component_write(component, cfg0, 0x02);
+@@ -946,8 +947,7 @@
+ 					      WCD939X_HPH_HPHR_REF_ENABLE, false);
+ 		snd_soc_component_write_field(component, WCD939X_DIGITAL_PDM_WD_CTL1,
+ 					      WCD939X_PDM_WD_CTL1_PDM_WD_EN, 0);
+-		if (wcd939x->hph_pcm_enabled)
+-			wcd939x_hph_pcm_post_pa(component, true);
++		wcd939x_hph_pcm_post_pa(component, true);
+ 
+ 		wcd_clsh_ctrl_set_state(wcd939x->clsh_info, WCD_CLSH_EVENT_POST_PA,
+ 					WCD_CLSH_STATE_HPHR, hph_mode);
+@@ -1085,8 +1085,7 @@
+ 					      WCD939X_HPH_HPHL_REF_ENABLE, false);
+ 		snd_soc_component_write_field(component, WCD939X_DIGITAL_PDM_WD_CTL0,
+ 					      WCD939X_PDM_WD_CTL0_PDM_WD_EN, 0);
+-		if (wcd939x->hph_pcm_enabled)
+-			wcd939x_hph_pcm_post_pa(component, false);
++		wcd939x_hph_pcm_post_pa(component, false);
+ 		wcd_clsh_ctrl_set_state(wcd939x->clsh_info, WCD_CLSH_EVENT_POST_PA,
+ 					WCD_CLSH_STATE_HPHL, hph_mode);
+ 		if (wcd939x->ldoh)
+@@ -3666,6 +3665,16 @@
+ 	struct wcd939x_priv *wcd939x = dev_get_drvdata(dai->dev);
+ 	struct wcd939x_sdw_priv *wcd = wcd939x->sdw_priv[dai->id];
+ 
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK && dai->component) {
++		u32 rate = params_rate(params);
++		bool native = (rate == 44100 || rate == 88200 ||
++			       rate == 176400 || rate == 352800);
++		wcd939x->is_native_clk = native;
++		snd_soc_component_update_bits(dai->component,
++					      WCD939X_DIGITAL_TOP_CLK_CFG,
++					      0x06, native ? 0x04 : 0x00);
++	}
++
+ 	return wcd939x_sdw_hw_params(wcd, substream, params, dai);
+ }
+ 

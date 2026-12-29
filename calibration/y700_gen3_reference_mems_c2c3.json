@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0.0",
+  "device": "Lenovo Legion Y700 Gen 3 (TB321FU, SM8650, Qualcomm WCD9395)",
+  "os_kernel": "Armada OS Linux 7.2.6",
+  "disclaimer": "Unit-specific reference calibration measured on the author's Y700 Gen 3 sample (TX0/TX2 MODE=ADC_NORMAL, DEC0/1 MODE=ADC_HIGH_PERF, TX_DEC0/1 Volume=84, 192 kHz S32_LE). Silicon MEMS c2/c3 distortion varies modestly across hardware units; this file works directly with scripts/mems_c2c3_selfcal.py --apply-wav --cal as a strong starting point, but re-running 3-distance self-calibration on your own unit is recommended for < -95 dBc precision.",
+  "cal_mic_vol": 12,
+  "pga_step_db": 1.5,
+  "freq_hz": 2003,
+  "distances_mm": [2, 7, 18],
+  "tags": ["d1_2mm", "d2_7mm", "d3_18mm"],
+  "method": "novak_deconv_2003hz_bounded_prior",
+  "channel_mapping": {
+    "ch0": "ADC1 (AMIC1)",
+    "ch1": "ADC3 (AMIC4)"
+  },
+  "ADC3": {
+    "c2": 0.038626,
+    "c3": 0.051394,
+    "H2_in_dbc": -66.32,
+    "H3_in_dbc": -77.45,
+    "A_dbfs": [-29.47, -37.15, -41.98],
+    "raw_H2_meas_dbc": [-51.26, -51.23, -51.27],
+    "raw_H3_meas_dbc": [-64.63, -64.07, -64.54],
+    "res2_dbc": [-121.3, -96.2, -96.9],
+    "res3_dbc": [-99.8, -90.5, -92.3]
+  },
+  "ADC1": {
+    "c2": 0.048474,
+    "c3": -0.008613,
+    "H2_in_dbc": -65.84,
+    "H3_in_dbc": -78.0,
+    "A_dbfs": [-28.49, -48.78, -32.34],
+    "raw_H2_meas_dbc": [-50.93, -53.01, -51.23],
+    "raw_H3_meas_dbc": [-65.17, -67.57, -64.33],
+    "res2_dbc": [-92.5, -94.3, -89.1],
+    "res3_dbc": [-104.4, -98.2, -96.9]
+  },
+  "known_acoustic_artifacts": {
+    "mems_port_helmholtz_hz": [27600, 27800],
+    "mems_port_helmholtz_q": [125, 170],
+    "note": "Exclude 27.6-27.8 kHz shared chassis port resonance when detecting headphone diaphragm breakup poles."
+  }
+}

@@ -1,0 +1,72 @@
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -211,6 +211,7 @@
+ 	int cols_index;
+ 	int rows_index;
+ 	u32 pcm_ports_mask;
++	void __iomem *rx_clk_muxsel;
+ 	unsigned long port_mask;
+ 	u32 intr_mask;
+ 	u8 rcmd_id;
+@@ -1037,6 +1038,10 @@
+  * predates the property.
+  */
+ static uint pcm_ports_mask;
++static uint hifi_pcm_native_si = 0x3f;
++module_param(hifi_pcm_native_si, uint, 0644);
++static uint hifi_pcm_native_rows = 64;
++module_param(hifi_pcm_native_rows, uint, 0644);
+ module_param(pcm_ports_mask, uint, 0644);
+ MODULE_PARM_DESC(pcm_ports_mask, "Bitmask of data ports carrying PCM (overrides qcom,pcm-ports-mask)");
+ 
+@@ -1173,6 +1178,14 @@
+ 	unsigned int m_port;
+ 	int i = 1;
+ 
++	if (ctrl->rx_clk_muxsel && ctrl->nports >= 9) {
++		bool native = (readl(ctrl->rx_clk_muxsel) & 1);
++		int target_rows = native ? hifi_pcm_native_rows : 50;
++		ctrl->pconfig[9].si = native ? hifi_pcm_native_si : 0x31;
++		ctrl->rows_index = sdw_find_row_index(target_rows);
++		bus->params.row = target_rows;
++	}
++
+ 	list_for_each_entry(m_rt, &bus->m_rt_list, bus_node) {
+ 		list_for_each_entry(p_rt, &m_rt->port_list, port_node) {
+ 			pcfg = &ctrl->pconfig[p_rt->num];
+@@ -1268,7 +1281,7 @@
+ 
+ 	/* hw parameters will be ignored as we only support PDM */
+ 	sconfig.ch_count = 1;
+-	sconfig.frame_rate = params_rate(params);
++	sconfig.frame_rate = (9600000 % params_rate(params)) ? 48000 : params_rate(params);
+ 	sconfig.type = stream->type;
+ 	sconfig.bps = 1;
+ 
+@@ -1527,6 +1540,26 @@
+ 		of_property_read_u8_index(np, "qcom,ports-lane-control", i, &pcfg->lane_control);
+ 	}
+ 
++	/*
++	 * Fix upstream SM8650 DT off-by-one bug in sm8650.dtsi:
++	 * HIFI_PCM (si=0x31, wl=0x18, bp=1, lane=1) is at port 8 while
++	 * WCD9395 rx-port-mapping maps DP6 (HIFI_PCM) to master port 9
++	 * (which has 0xff across all properties). Move port 8 -> port 9
++	 * and enable PCM port format (BIT(9)) on this RX master only.
++	 */
++	if (ctrl->num_dout_ports == 11 && ctrl->nports >= 9 &&
++	    ctrl->pconfig[9].si == SWR_INVALID_PARAM &&
++	    ctrl->pconfig[8].si == 0x31) {
++		ctrl->pconfig[9] = ctrl->pconfig[8];
++		ctrl->pconfig[8].si = SWR_INVALID_PARAM;
++		ctrl->pcm_ports_mask |= BIT(9);
++		ctrl->rx_clk_muxsel = devm_ioremap(ctrl->dev, 0x06bec0d8, 4);
++		dev_info(ctrl->dev,
++			 "SM8650 RX SWR: fixed HIFI_PCM port 8->9 off-by-one (si=0x%x wl=0x%x bp=%u lane=%u)\n",
++			 ctrl->pconfig[9].si, ctrl->pconfig[9].word_length,
++			 ctrl->pconfig[9].bp_mode, ctrl->pconfig[9].lane_control);
++	}
++
+ 	return 0;
+ }
+ 

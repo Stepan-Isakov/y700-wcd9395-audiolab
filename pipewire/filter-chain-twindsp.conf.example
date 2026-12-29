@@ -1,0 +1,88 @@
+# PipeWire Real-Time Filter-Chain Template for TwinDSP on Lenovo Legion Y700 Gen 3
+#
+# Measured performance on Snapdragon 8 Gen 3 (SM8650, Linux 7.2.6):
+#   - 96 kHz stereo, 1024-tap causal NEON FIR + nonlinear state-space inverse:
+#     ~5.05% of a single performance core (~19.8x real-time headroom)
+#   - 1024/96000 quantum = 10.67 ms PipeWire buffer (prevents XRUNs with display off)
+#
+# Usage:
+#   1. Copy to ~/.config/pipewire/filter-chain-twindsp.conf
+#   2. Replace /path/to/libtwin_dsp_ladspa.so with your compiled ARM64 LADSPA plugin path
+#   3. Set TWIN_DSP_PROFILE=/path/to/your_headphone.twin in your systemd user unit
+#   4. IMPORTANT (Snapdragon 8 Gen 3 big.LITTLE trap):
+#      When display backlight is set to 0, the Linux scheduler may migrate the PipeWire
+#      filter-chain onto efficiency cores (Cortex-A520 @ 364 MHz), causing XRUN clicks.
+#      Pin your user service (~/.config/systemd/user/twindsp.service) with:
+#        [Service]
+#        CPUAffinity=2-7
+#        Environment=TWIN_DSP_PROFILE=%h/.config/twindsp/active.twin
+#        ExecStart=/usr/bin/pipewire -c %h/.config/pipewire/filter-chain-twindsp.conf
+#
+#   5. Set "Drive Scale (dB)" to match your active WCD9395 ceiling vs calibration voltage:
+#        Drive Scale (dB) = 20 * log10(V_listen_fs / V_cal_fs)
+#      Example: if calibrated at overear (RX=76, 0.2389 Vrms) and listening at iem (RX=66, 0.0755 Vrms):
+#        Drive Scale (dB) = -10.0
+
+context.properties = {
+    log.level = 0
+}
+
+context.spa-libs = {
+    audio.convert.* = audioconvert/libspa-audioconvert
+    support.*       = support/libspa-support
+}
+
+context.modules = [
+    { name = libpipewire-module-rt
+        args = { nice.level = -11 }
+        flags = [ ifexists nofail ]
+    }
+    { name = libpipewire-module-protocol-native }
+    { name = libpipewire-module-client-node }
+    { name = libpipewire-module-adapter }
+    { name = libpipewire-module-filter-chain
+        args = {
+            node.description = "TwinDSP Real-Time (96 kHz)"
+            media.name       = "TwinDSP Real-Time (96 kHz)"
+            filter.graph = {
+                nodes = [
+                    {
+                        type   = ladspa
+                        name   = twindsp
+                        plugin = "/path/to/libtwin_dsp_ladspa.so"
+                        label  = twin_dsp_stereo
+                        control = {
+                            "Mode"             = 2.0
+                            "EQ Enable"        = 1.0
+                            "Drive Scale (dB)" = 0.0
+                        }
+                    }
+                ]
+                inputs  = [ "twindsp:Input L"  "twindsp:Input R" ]
+                outputs = [ "twindsp:Output L" "twindsp:Output R" ]
+            }
+            capture.props = {
+                node.name        = "twindsp_sink"
+                node.description = "TwinDSP Real-Time (96 kHz)"
+                media.class      = Audio/Sink
+                node.virtual     = false
+                device.class     = "sound"
+                device.icon-name = "audio-headphones"
+                priority.session = 1500
+                audio.rate       = 96000
+                audio.channels   = 2
+                audio.position   = [ FL FR ]
+                node.latency     = "1024/96000"
+            }
+            playback.props = {
+                node.name      = "twindsp_out"
+                node.passive   = true
+                target.object  = "alsa_output.platform-sound.HiFi__Headphones__sink"
+                audio.rate     = 96000
+                audio.channels = 2
+                audio.position = [ FL FR ]
+                node.latency   = "1024/96000"
+            }
+        }
+    }
+]

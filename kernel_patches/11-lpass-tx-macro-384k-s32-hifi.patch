@@ -1,0 +1,84 @@
+--- a/sound/soc/codecs/lpass-tx-macro.c
++++ b/sound/soc/codecs/lpass-tx-macro.c
+@@ -189,10 +189,12 @@
+ 
+ #define TX_MACRO_RATES (SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 |\
+ 			SNDRV_PCM_RATE_32000 | SNDRV_PCM_RATE_48000 |\
+-			SNDRV_PCM_RATE_96000 | SNDRV_PCM_RATE_192000)
++			SNDRV_PCM_RATE_96000 | SNDRV_PCM_RATE_192000 |\
++			SNDRV_PCM_RATE_384000)
+ #define TX_MACRO_FORMATS (SNDRV_PCM_FMTBIT_S16_LE |\
+ 			SNDRV_PCM_FMTBIT_S24_LE |\
+-			SNDRV_PCM_FMTBIT_S24_3LE)
++			SNDRV_PCM_FMTBIT_S24_3LE |\
++			SNDRV_PCM_FMTBIT_S32_LE)
+ 
+ #define  CF_MIN_3DB_4HZ			0x0
+ #define  CF_MIN_3DB_75HZ		0x1
+@@ -1193,19 +1195,19 @@
+ 	u8 decimator;
+ 
+ 	/* active decimator not set yet */
+-	if (tx->active_decimator[dai->id] == -1)
++	if (!tx->active_ch_mask[dai->id])
+ 		return 0;
+ 
+-	decimator = tx->active_decimator[dai->id];
+-
+-	if (mute)
+-		snd_soc_component_write_field(component,
+-					      CDC_TXn_TX_PATH_CTL(decimator),
+-					      CDC_TXn_PGA_MUTE_MASK, 0x1);
+-	else
+-		snd_soc_component_update_bits(component,
+-					      CDC_TXn_TX_PATH_CTL(decimator),
+-					      CDC_TXn_PGA_MUTE_MASK, 0x0);
++	for_each_set_bit(decimator, &tx->active_ch_mask[dai->id], TX_MACRO_DEC_MAX) {
++		if (mute)
++			snd_soc_component_write_field(component,
++						      CDC_TXn_TX_PATH_CTL(decimator),
++						      CDC_TXn_PGA_MUTE_MASK, 0x1);
++		else
++			snd_soc_component_update_bits(component,
++						      CDC_TXn_TX_PATH_CTL(decimator),
++						      CDC_TXn_PGA_MUTE_MASK, 0x0);
++	}
+ 
+ 	return 0;
+ }
+@@ -1224,7 +1226,7 @@
+ 			.stream_name = "TX_AIF1 Capture",
+ 			.rates = TX_MACRO_RATES,
+ 			.formats = TX_MACRO_FORMATS,
+-			.rate_max = 192000,
++			.rate_max = 384000,
+ 			.rate_min = 8000,
+ 			.channels_min = 1,
+ 			.channels_max = 8,
+@@ -1238,7 +1240,7 @@
+ 			.stream_name = "TX_AIF2 Capture",
+ 			.rates = TX_MACRO_RATES,
+ 			.formats = TX_MACRO_FORMATS,
+-			.rate_max = 192000,
++			.rate_max = 384000,
+ 			.rate_min = 8000,
+ 			.channels_min = 1,
+ 			.channels_max = 8,
+@@ -1252,7 +1254,7 @@
+ 			.stream_name = "TX_AIF3 Capture",
+ 			.rates = TX_MACRO_RATES,
+ 			.formats = TX_MACRO_FORMATS,
+-			.rate_max = 192000,
++			.rate_max = 384000,
+ 			.rate_min = 8000,
+ 			.channels_min = 1,
+ 			.channels_max = 8,
+@@ -1338,7 +1340,7 @@
+ 			snd_soc_dapm_get_enum_double, tx_macro_put_dec_enum);
+ 
+ static const char * const dec_mode_mux_text[] = {
+-	"ADC_DEFAULT", "ADC_LOW_PWR", "ADC_HIGH_PERF",
++	"ADC_DEFAULT", "ADC_LOW_PWR", "ADC_HIGH_PERF", "ADC_HIFI",
+ };
+ 
+ static const struct soc_enum dec_mode_mux_enum[] = {

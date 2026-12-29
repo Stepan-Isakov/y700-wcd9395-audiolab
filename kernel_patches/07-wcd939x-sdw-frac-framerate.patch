@@ -1,0 +1,11 @@
+--- a/sound/soc/codecs/wcd939x-sdw.c
++++ b/sound/soc/codecs/wcd939x-sdw.c
+@@ -160,7 +160,7 @@
+ 	}
+ 
+ 	wcd->sconfig.bps = 1;
+-	wcd->sconfig.frame_rate = params_rate(params);
++	wcd->sconfig.frame_rate = (9600000 % params_rate(params)) ? 48000 : params_rate(params);
+ 	if (wcd->is_tx)
+ 		wcd->sconfig.direction = SDW_DATA_DIR_TX;
+ 	else

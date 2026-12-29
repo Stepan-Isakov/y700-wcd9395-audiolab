@@ -1,0 +1,28 @@
+#!/bin/sh
+# Pure POSIX vermagic-safe loader for Y700 Hi-Fi audio kmods (lives in /etc/kmods for early boot).
+set -eu
+MOD="$1"
+KO="/etc/kmods/${MOD}.ko"
+KREL="$(uname -r)"
+
+if [ -f "$KO" ]; then
+    VM="$(/sbin/modinfo -F vermagic "$KO" 2>/dev/null || true)"
+    VM="${VM%% *}"
+    if [ "$VM" = "$KREL" ]; then
+        DEPS="$(/sbin/modinfo -F depends "$KO" 2>/dev/null || true)"
+        OLDIFS="$IFS"
+        IFS=","
+        for dep in $DEPS; do
+            IFS="$OLDIFS"
+            [ -n "$dep" ] && /sbin/modprobe "$dep" 2>/dev/null || true
+            IFS=","
+        done
+        IFS="$OLDIFS"
+        if /sbin/insmod "$KO" 2>/dev/null; then
+            exit 0
+        fi
+    else
+        echo "$KREL" > /run/y700-kmods-need-rebuild 2>/dev/null || true
+    fi
+fi
+exec /sbin/modprobe --ignore-install "$MOD"

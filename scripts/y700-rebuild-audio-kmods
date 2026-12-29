@@ -1,0 +1,186 @@
+#!/bin/bash
+# Automated Lenovo Legion Y700 Gen 3 (TB321FU, Armada OS Linux 7.2.6) Hi-Fi RX + Ultrasonic 24-bit TX
+# kernel module rebuilder.
+#
+# Usage:
+#   sudo ./scripts/y700-rebuild-audio-kmods [--force] [--patch-dir /path/to/kernel_patches]
+#
+# Fetches the exact running kernel tarball from kernel.org + enij90/armada-tb321fu base audio/soundwire
+# patches, applies all 12 audio patches (01..07 playback Hi-Fi PCM & Dual-Quartz + 09..13 192/384 kHz
+# 24-in-32 S32_LE capture & TX Wideband Mask) inside a rootless Fedora 'kbuilder' podman container,
+# verifies vermagic against `uname -r`, and installs all 9 audio .ko modules into /etc/kmods.
+set -euo pipefail
+
+FORCE=0
+PATCH_DIR=""
+BUILD_USER="${Y700_BUILD_USER:-${SUDO_USER:-armada}}"
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --force) FORCE=1 ;;
+        --patch-dir) shift; PATCH_DIR="$1" ;;
+        --user) shift; BUILD_USER="$1" ;;
+        -h|--help)
+            sed -n '2,12p' "$0"
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
+
+if [ -z "$PATCH_DIR" ]; then
+    SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+    if [ -d "$SCRIPT_DIR/../kernel_patches" ]; then
+        PATCH_DIR="$(cd "$SCRIPT_DIR/../kernel_patches" && pwd)"
+    else
+        PATCH_DIR="/var/local/y700-hifi-patches"
+    fi
+fi
+
+if [ ! -d "$PATCH_DIR" ]; then
+    echo "ERROR: Patch directory not found: $PATCH_DIR" >&2
+    exit 1
+fi
+
+KREL="$(uname -r)"
+KMAJ="${KREL%%.*}"
+KBASE="${KREL%%-*}"
+KBUILD_DIR="/var/local/kbuild"
+ARMADA_REPO="https://api.github.com/repos/enij90/armada-tb321fu/contents/packages/kernel/patches"
+ARMADA_RAW="https://raw.githubusercontent.com/enij90/armada-tb321fu/main/packages/kernel/patches"
+
+MODS=(
+  "sound/soc/qcom/qdsp6/snd-q6dsp-common.ko"
+  "sound/soc/qcom/qdsp6/q6apm-dai.ko"
+  "sound/soc/qcom/qdsp6/q6apm-lpass-dais.ko"
+  "sound/soc/qcom/snd-soc-sc8280xp.ko"
+  "drivers/soundwire/soundwire-qcom.ko"
+  "sound/soc/codecs/snd-soc-lpass-rx-macro.ko"
+  "sound/soc/codecs/snd-soc-lpass-tx-macro.ko"
+  "sound/soc/codecs/snd-soc-wcd939x.ko"
+  "sound/soc/codecs/snd-soc-wcd939x-sdw.ko"
+)
+
+if [ "$FORCE" = "0" ] && [ -f /etc/kmods/snd-soc-wcd939x.ko ] && [ -f /etc/kmods/q6apm-lpass-dais.ko ] && [ -f /etc/kmods/snd-soc-lpass-tx-macro.ko ]; then
+    VM1="$(/sbin/modinfo -F vermagic /etc/kmods/snd-soc-wcd939x.ko 2>/dev/null | awk '{print $1}')"
+    VM2="$(/sbin/modinfo -F vermagic /etc/kmods/q6apm-lpass-dais.ko 2>/dev/null | awk '{print $1}')"
+    VM3="$(/sbin/modinfo -F vermagic /etc/kmods/snd-soc-lpass-tx-macro.ko 2>/dev/null | awk '{print $1}')"
+    if [ "$VM1" = "$KREL" ] && [ "$VM2" = "$KREL" ] && [ "$VM3" = "$KREL" ]; then
+        echo "All 9 custom audio kmods already match running kernel $KREL (use --force to rebuild)."
+        exit 0
+    fi
+fi
+
+echo "=== Rebuilding 9 Y700 AudioLab kmods for kernel $KREL (patches: $PATCH_DIR, user: $BUILD_USER) ==="
+mkdir -p "$KBUILD_DIR/patches-$KREL" "$KBUILD_DIR/custom_patches" /etc/kmods /var/local/kmods
+rm -f "$KBUILD_DIR/custom_patches"/*.patch
+cp -f "$PATCH_DIR"/*.patch "$KBUILD_DIR/custom_patches/"
+chown -R "$BUILD_USER:$BUILD_USER" "$KBUILD_DIR"
+
+# Extract live kernel .config
+if [ -r /proc/config.gz ]; then
+    zcat /proc/config.gz > "$KBUILD_DIR/.config.$KREL"
+elif [ -r "/lib/modules/$KREL/config" ]; then
+    cp "/lib/modules/$KREL/config" "$KBUILD_DIR/.config.$KREL"
+else
+    echo "ERROR: Cannot find kernel .config for $KREL" >&2
+    exit 1
+fi
+chown "$BUILD_USER:$BUILD_USER" "$KBUILD_DIR/.config.$KREL"
+
+# Run build as non-root container user inside Fedora kbuilder container
+su - "$BUILD_USER" -c "
+set -euo pipefail
+podman start kbuilder >/dev/null 2>&1 || podman run -d --name kbuilder -v /var/local/kbuild:/work registry.fedoraproject.org/fedora:44 sleep infinity >/dev/null
+podman exec kbuilder bash -c '
+set -euo pipefail
+KREL=\"$KREL\"
+KMAJ=\"$KMAJ\"
+KBASE=\"$KBASE\"
+cd /work
+
+command -v gcc >/dev/null || dnf -y install gcc make flex bison bc elfutils-libelf-devel openssl-devel perl patch xz tar curl python3
+
+TAR=\"linux-\${KBASE}.tar.xz\"
+if [ ! -f \"\$TAR\" ]; then
+    echo \"Downloading \$TAR from kernel.org...\"
+    curl -fL --retry 3 -o \"\$TAR\" \"https://cdn.kernel.org/pub/linux/kernel/v\${KMAJ}.x/\$TAR\"
+fi
+
+SRC=\"/work/linux-\${KREL}\"
+rm -rf \"\$SRC\"
+mkdir -p \"\$SRC\"
+tar -xf \"\$TAR\" -C \"\$SRC\" --strip-components=1
+
+# Fetch relevant Armada OS (enij90/armada-tb321fu) base audio & soundwire patches
+mkdir -p \"/work/patches-\${KREL}\"
+python3 - <<PY
+import json, os, urllib.request
+api = \"$ARMADA_REPO\"
+raw = \"$ARMADA_RAW\"
+req = urllib.request.Request(api, headers={\"User-Agent\": \"y700-audiolab-kbuild\"})
+items = json.loads(urllib.request.urlopen(req, timeout=20).read().decode())
+keys = (\"wcd\", \"soundwire\", \"rx-macro\", \"tx-macro\", \"sc8280xp\", \"q6apm\", \"q6dsp\", \"audioreach\", \"tdm\", \"mi2s\", \"audio\")
+for it in items:
+    n = it[\"name\"]
+    if n.endswith(\".patch\") and any(k in n.lower() for k in keys):
+        out = os.path.join(\"/work/patches-\${KREL}\", n)
+        if not os.path.exists(out):
+            urllib.request.urlretrieve(f\"{raw}/{n}\", out)
+            print(\"Fetched base patch:\", n)
+PY
+
+cd \"\$SRC\"
+for p in \$(ls \"/work/patches-\${KREL}\"/*.patch 2>/dev/null | sort); do
+    if patch -p1 --batch --forward --dry-run < \"\$p\" >/dev/null 2>&1; then
+        patch -p1 --batch --forward < \"\$p\" >/dev/null
+    else
+        echo \"[base-skip] \$(basename \"\$p\")\"
+    fi
+done
+
+echo \"Applying 12 Y700 AudioLab kernel patches...\"
+for p in \$(ls /work/custom_patches/*.patch 2>/dev/null | sort); do
+    echo \"  -> \$(basename \"\$p\")\"
+    patch -p1 --batch --forward --fuzz=3 < \"\$p\"
+done
+
+cp \"/work/.config.\${KREL}\" .config
+EXTRA=\"\${KREL#\$KBASE}\"
+sed -i \"s/^EXTRAVERSION =.*/EXTRAVERSION = \${EXTRA}/\" Makefile
+make olddefconfig >/dev/null
+make -j\$(nproc) modules_prepare >/dev/null
+
+# Build all 9 audio modules (KBUILD_MODPOST_WARN=1 handles missing top-level Module.symvers)
+make -j\$(nproc) KBUILD_MODPOST_WARN=1 M=sound/soc/qcom/qdsp6 snd-q6dsp-common.ko q6apm-dai.ko q6apm-lpass-dais.ko
+make -j\$(nproc) KBUILD_MODPOST_WARN=1 M=sound/soc/qcom snd-soc-sc8280xp.ko
+make -j\$(nproc) KBUILD_MODPOST_WARN=1 M=drivers/soundwire soundwire-qcom.ko
+make -j\$(nproc) KBUILD_MODPOST_WARN=1 M=sound/soc/codecs snd-soc-lpass-rx-macro.ko snd-soc-lpass-tx-macro.ko snd-soc-wcd939x.ko snd-soc-wcd939x-sdw.ko
+
+mkdir -p \"/work/out-\${KREL}\"
+for m in ${MODS[*]}; do
+    cp -f \"\$m\" \"/work/out-\${KREL}/\"
+done
+'
+"
+
+echo "Verifying vermagic and installing into /etc/kmods and /var/local/kmods..."
+for m in "${MODS[@]}"; do
+    bn="$(basename "$m")"
+    src="$KBUILD_DIR/out-$KREL/$bn"
+    vm="$(/sbin/modinfo -F vermagic "$src" | awk '{print $1}')"
+    if [ "$vm" != "$KREL" ]; then
+        echo "ERROR: $bn vermagic '$vm' != '$KREL'!" >&2
+        exit 1
+    fi
+    install -m 644 "$src" "/etc/kmods/$bn"
+    install -m 644 "$src" "/var/local/kmods/$bn"
+    echo "  INSTALLED: $bn (vermagic=$vm)"
+done
+
+rm -f /run/y700-kmods-need-rebuild
+echo "DONE! Reboot to load the rebuilt Hi-Fi RX + 24-in-32 TX kernel modules."

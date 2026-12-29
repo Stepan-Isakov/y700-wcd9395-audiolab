@@ -1,0 +1,604 @@
+#!/usr/bin/env python3
+"""
+y700-wcd939x-hifi — Lenovo Legion Y700 Gen 3 (SM8650 / WCD9395 + FSA4480)
+Hi-Fi PCM, Hearing-Protection, USB-DAC Handover & PipeWire TwinDSP Daemon.
+
+Hardware invariants (Linux 7.2.6 / Qualcomm WCD9395 + FSA4480):
+  1. FSA4480 USB-C analog audio mux (I2C bus 2 @ 0x42 / 0x43):
+     - Monitors switch-select reg 0x05 ((val & 0x18) == 0x00 => analog audio active).
+     - Preserves reg 0x05 polarity/orientation (0x00 CTIA vs 0x07 flipped/OMTP) — NEVER clobbers it.
+     - Unlocks AGND + SENSE + L/R switches by fixing reg 0x04 -> 0x9F when left at 0x99.
+  2. Qualcomm WCD9395 SoundWire DP refcount safety (CRITICAL):
+     - NEVER toggles HPHL Switch, HPHR Switch, HPHL_RDAC Switch, HPHR_RDAC Switch,
+       HPH PCM Switch, or RX_HPH PCM Switch at runtime!
+     - Mutating those DAPM/SoundWire switches on a booted SM8650 SoundWire graph corrupts
+       Data Port (DP) refcounts / port mapping and can silence audio until reboot.
+     - Leaves boot/UCM2 SoundWire DP6 (Port 9) routing intact and only manages safe runtime
+       controls (companders, Class-H/AB Hi-Fi mode, digital/analog gain ceilings).
+  3. Hearing-protection ceiling modes (read from mode file, default /var/local/etc/y700_gain_mode):
+     - iem     (default): RX_RX0/1 = 66 (-18.0 dB, 0.0755 Vrms into 32 Ohm), HPHL/R <= 20 (0 dB analog)
+     - overear          : RX_RX0/1 = 76 ( -8.0 dB, 0.2389 Vrms into 32 Ohm), HPHL/R <= 20 (0 dB analog)
+     - full             : RX_RX0/1 = 84 (  0.0 dB, 0.6000 Vrms into 32 Ohm), HPHL/R <= 20 (0 dB analog)
+  4. PipeWire & TwinDSP integration:
+     - When virtual sink `twindsp_sink` is active, locks underlying WCD9395 Headphones sink to
+       raw volume 52057 (-6.00 dB => HPH=20, 0.0 dB analog, zero +6 dB boost) and makes
+       `twindsp_sink` the default sink so hardware volume keys adjust pre-DSP gain cleanly.
+     - Automatically hands over default sink when an external USB-Audio DAC is plugged/unplugged.
+
+Configuration via environment variables or CLI flags:
+  Y700_AUDIO_USER       PipeWire desktop user (auto-detected from /run/user/<uid> if unset)
+  Y700_AUDIO_UID        PipeWire desktop UID  (auto-detected from Y700_AUDIO_USER if unset)
+  Y700_GAIN_MODE_FILE   Path to ceiling mode file (default: /var/local/etc/y700_gain_mode)
+  Y700_ALSA_CARD        ALSA card identifier (default: hw:0)
+  Y700_I2C_BUS          I2C bus device for FSA4480 (default: /dev/i2c-2)
+  Y700_TWIN_SINK        PipeWire TwinDSP sink name (default: twindsp_sink)
+  Y700_USB_DAC_VOL_RAW  Optional PipeWire raw volume cap for external USB DACs (0 = disabled)
+  Y700_USB_DAC_MATCH    Optional substring to match USB DAC for volume cap (e.g. "FiiO_K3")
+  Y700_POLL_INTERVAL    Poll interval in seconds (default: 1.5)
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import os
+import pwd
+import re
+import signal
+import sys
+import subprocess
+import time
+from pathlib import Path
+
+I2C_SLAVE_FORCE = 0x0706
+FSA4480_ADDRS = (0x42, 0x43)
+FSA4480_REG_SWITCH_ENABLE = 0x04
+FSA4480_REG_SWITCH_SELECT = 0x05
+FSA4480_ENABLE_ALL_AUDIO = 0x9F
+
+WCD_SINK = "alsa_output.platform-sound.HiFi__Headphones__sink"
+SPK_SINK = "alsa_output.platform-sound.HiFi__Speaker__sink"
+ALSA_CARD_NODE = "alsa_card.platform-sound"
+DEFAULT_TWIN_SINK = "twindsp_sink"
+DEFAULT_GAIN_MODE_FILE = "/var/local/etc/y700_gain_mode"
+
+# PipeWire cubic volume 52057/65536 (-6.00 dB) maps to exact HPHL/R = 20 (0.0 dB analog, NO +6 dB boost)
+SAFE_PW_VOL_RAW = 52057
+MAX_SAFE_HPH = 20
+
+# Measured 32-Ohm loaded RMS output voltage per ceiling mode (at HPHL/R = 20, 0.0 dB analog)
+GAIN_MODES: dict[str, dict[str, str | int | float]] = {
+    "iem":     {"rx": 66, "db": -18.0, "vrms_32ohm": 0.0755, "label": "IEM hearing protection (-18 dB)"},
+    "overear": {"rx": 76, "db":  -8.0, "vrms_32ohm": 0.2389, "label": "Over-ear moderate (-8 dB)"},
+    "full":    {"rx": 84, "db":   0.0, "vrms_32ohm": 0.6000, "label": "Full Class-AB headroom (0 dB)"},
+}
+
+# HARD SAFETY INVARIANT: Never mutate these DAPM/SoundWire switches at runtime!
+# Toggling them on SM8650 kernel 7.2.6 breaks SoundWire DP refcounts / port mapping.
+FORBIDDEN_RUNTIME_CONTROLS = frozenset({
+    "HPHL Switch",
+    "HPHR Switch",
+    "HPHL_RDAC Switch",
+    "HPHR_RDAC Switch",
+    "HPH PCM Switch",
+    "RX_HPH PCM Switch",
+})
+
+_STOP_REQUESTED = False
+
+
+def _handle_signal(signum: int, _frame: object) -> None:
+    global _STOP_REQUESTED
+    _STOP_REQUESTED = True
+    print(f"[y700-hifi] Received signal {signum}, shutting down cleanly.", flush=True)
+
+
+def resolve_audio_user(user_arg: str | None, uid_arg: int | None) -> tuple[str | None, int | None]:
+    """Resolve the desktop PipeWire session user and UID without hardcoding any username."""
+    env_user = user_arg or os.environ.get("Y700_AUDIO_USER", "").strip()
+    env_uid = uid_arg
+    if env_uid is None and os.environ.get("Y700_AUDIO_UID", "").strip().isdigit():
+        env_uid = int(os.environ["Y700_AUDIO_UID"].strip())
+
+    if env_user:
+        try:
+            pw = pwd.getpwnam(env_user)
+            return pw.pw_name, (env_uid if env_uid is not None else pw.pw_uid)
+        except KeyError:
+            return env_user, env_uid
+
+    if env_uid is not None:
+        try:
+            pw = pwd.getpwuid(env_uid)
+            return pw.pw_name, pw.pw_uid
+        except KeyError:
+            return None, env_uid
+
+    # Auto-detect active PipeWire runtime directory under /run/user/<uid>
+    run_user = Path("/run/user")
+    if run_user.is_dir():
+        candidates: list[int] = []
+        for entry in sorted(run_user.iterdir()):
+            if entry.name.isdigit() and int(entry.name) >= 1000:
+                if (entry / "pipewire-0").exists() or (entry / "pulse").exists():
+                    candidates.append(int(entry.name))
+        if not candidates:
+            for entry in sorted(run_user.iterdir()):
+                if entry.name.isdigit() and int(entry.name) >= 1000:
+                    candidates.append(int(entry.name))
+        for uid in candidates:
+            try:
+                pw = pwd.getpwuid(uid)
+                return pw.pw_name, pw.pw_uid
+            except KeyError:
+                continue
+
+    return None, None
+
+
+def read_gain_mode(mode_file: Path) -> str:
+    """Return active ceiling mode ('iem', 'overear', or 'full'); defaults safely to 'iem'."""
+    try:
+        raw = mode_file.read_text(encoding="utf-8").strip().lower()
+        if raw in GAIN_MODES:
+            return raw
+    except OSError:
+        pass
+    return "iem"
+
+
+class Y700AudioLabDaemon:
+    def __init__(
+        self,
+        *,
+        alsa_card: str = "hw:0",
+        i2c_bus: str = "/dev/i2c-2",
+        mode_file: Path = Path(DEFAULT_GAIN_MODE_FILE),
+        twin_sink: str = DEFAULT_TWIN_SINK,
+        audio_user: str | None = None,
+        audio_uid: int | None = None,
+        usb_vol_raw: int = 0,
+        usb_match: str = "",
+        dry_run: bool = False,
+    ) -> None:
+        self.alsa_card = alsa_card
+        self.i2c_bus = i2c_bus
+        self.mode_file = mode_file
+        self.twin_sink = twin_sink
+        self.audio_user, self.audio_uid = resolve_audio_user(audio_user, audio_uid)
+        self.usb_vol_raw = usb_vol_raw
+        self.usb_match = usb_match
+        self.dry_run = dry_run
+        self._hph_mode_target: tuple[str, str] | None = None
+
+    def _ensure_audio_user(self) -> bool:
+        if self.audio_user and self.audio_uid is not None:
+            return True
+        self.audio_user, self.audio_uid = resolve_audio_user(self.audio_user, self.audio_uid)
+        return bool(self.audio_user and self.audio_uid is not None)
+
+    def _run_as_audio_user(self, cmd: list[str], capture: bool = False) -> str | None:
+        if not self._ensure_audio_user():
+            return None
+        runtime_dir = f"/run/user/{self.audio_uid}"
+        if not os.path.isdir(runtime_dir):
+            return None
+        env = os.environ.copy()
+        env["XDG_RUNTIME_DIR"] = runtime_dir
+        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={runtime_dir}/bus"
+
+        if os.geteuid() == 0:
+            full_cmd = ["runuser", "-u", self.audio_user, "--", *cmd]
+        else:
+            full_cmd = cmd
+
+        if self.dry_run and not capture:
+            print(f"[dry-run] {' '.join(full_cmd)}", flush=True)
+            return ""
+        try:
+            if capture:
+                return subprocess.check_output(full_cmd, env=env, text=True, stderr=subprocess.DEVNULL)
+            subprocess.run(full_cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            return ""
+        except Exception:
+            return None
+
+    def fix_fsa4480(self) -> int | None:
+        """
+        Inspect both FSA4480 USB-C analog audio muxes (0x42, 0x43) on I2C bus 2.
+        When analog audio mode is active ((reg 0x05 & 0x18) == 0x00), ensure reg 0x04 == 0x9F
+        (enabling L, R, AGND, and SENSE switches) WITHOUT modifying reg 0x05 orientation.
+        """
+        active_addr = None
+        for addr in FSA4480_ADDRS:
+            fd = -1
+            try:
+                fd = os.open(self.i2c_bus, os.O_RDWR)
+                fcntl.ioctl(fd, I2C_SLAVE_FORCE, addr)
+                os.write(fd, bytes([FSA4480_REG_SWITCH_SELECT]))
+                sel = os.read(fd, 1)[0]
+                os.write(fd, bytes([FSA4480_REG_SWITCH_ENABLE]))
+                cfg = os.read(fd, 1)[0]
+                if (sel & 0x18) == 0x00:
+                    active_addr = addr
+                    if cfg != FSA4480_ENABLE_ALL_AUDIO:
+                        if self.dry_run:
+                            print(
+                                f"[dry-run] fsa4480 @0x{addr:02x}: would write reg 0x04 "
+                                f"0x{cfg:02x} -> 0x{FSA4480_ENABLE_ALL_AUDIO:02x} (sel=0x{sel:02x})",
+                                flush=True,
+                            )
+                        else:
+                            os.write(fd, bytes([FSA4480_REG_SWITCH_ENABLE, FSA4480_ENABLE_ALL_AUDIO]))
+                            print(
+                                f"[y700-hifi] fsa4480 @0x{addr:02x}: unlocked AGND/SENSE "
+                                f"(reg 0x04: 0x{cfg:02x} -> 0x{FSA4480_ENABLE_ALL_AUDIO:02x}, sel=0x{sel:02x})",
+                                flush=True,
+                            )
+            except OSError:
+                pass
+            finally:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+        return active_addr
+
+    @staticmethod
+    def has_usb_audio_card() -> bool:
+        try:
+            return "USB-Audio" in Path("/proc/asound/cards").read_text(encoding="utf-8")
+        except OSError:
+            return False
+
+    def list_pw_sinks(self) -> list[str]:
+        out = self._run_as_audio_user(["pactl", "list", "sinks", "short"], capture=True)
+        if not out:
+            return []
+        return [line.split()[1] for line in out.splitlines() if len(line.split()) >= 2]
+
+    def get_usb_dac_sink(self, sinks: list[str] | None = None) -> str | None:
+        if not self.has_usb_audio_card():
+            return None
+        sinks = sinks if sinks is not None else self.list_pw_sinks()
+        for sink in sinks:
+            if sink.startswith("alsa_output.usb-"):
+                return sink
+        return None
+
+    def pactl(self, *args: str) -> None:
+        self._run_as_audio_user(["pactl", *args], capture=False)
+
+    def get_sink_pw_vol_raw(self, sink_name: str) -> int | None:
+        out = self._run_as_audio_user(["pactl", "get-sink-volume", sink_name], capture=True)
+        if not out:
+            return None
+        match = re.search(r"front-left:\s*(\d+)", out)
+        return int(match.group(1)) if match else None
+
+    def get_controls(self) -> dict[str, str]:
+        out = subprocess.check_output(["amixer", "-D", self.alsa_card, "controls"], text=True)
+        ctrl_map: dict[str, str] = {}
+        for line in out.splitlines():
+            match = re.match(r"numid=(\d+),iface=MIXER,name='(.+)'", line)
+            if match:
+                ctrl_map[match.group(2)] = match.group(1)
+        return ctrl_map
+
+    def cget_raw(self, nmap: dict[str, str], name: str) -> str | None:
+        if name not in nmap:
+            return None
+        try:
+            return subprocess.check_output(
+                ["amixer", "-D", self.alsa_card, "cget", f"numid={nmap[name]}"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            )
+        except subprocess.CalledProcessError:
+            return None
+
+    def cget(self, nmap: dict[str, str], name: str) -> str | None:
+        out = self.cget_raw(nmap, name)
+        if not out:
+            return None
+        for line in out.splitlines():
+            if ": values=" in line:
+                return line.split(": values=")[1].strip()
+        return None
+
+    def cset(self, nmap: dict[str, str], name: str, val: str) -> None:
+        # Runtime safety guard: refuse to ever touch SoundWire DP refcount switches!
+        if name in FORBIDDEN_RUNTIME_CONTROLS:
+            raise RuntimeError(
+                f"SAFETY ABORT: Refusing to mutate '{name}' at runtime (SoundWire DP refcount trap)."
+            )
+        if name not in nmap:
+            return
+        if self.dry_run:
+            print(f"[dry-run] amixer -D {self.alsa_card} cset 'name={name}' {val}", flush=True)
+            return
+        subprocess.run(
+            ["amixer", "-D", self.alsa_card, "cset", f"numid={nmap[name]}", str(val)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+
+    def resolve_hph_mode_target(self, nmap: dict[str, str]) -> tuple[str, str]:
+        """
+        Prefer kernel 7.2.6 `CLS_AB_LOHIFI` (enum #8) when advertised by `wcd939x.c`,
+        falling back to `CLS_AB_HIFI` (enum #6) on older kernels without enum #8.
+        """
+        if self._hph_mode_target is not None:
+            return self._hph_mode_target
+        raw = self.cget_raw(nmap, "RX HPH Mode") or ""
+        if "'CLS_AB_LOHIFI'" in raw:
+            m = re.search(r"Item #(\d+)\s+'CLS_AB_LOHIFI'", raw)
+            self._hph_mode_target = ("CLS_AB_LOHIFI", m.group(1) if m else "8")
+        elif "'CLS_AB_HIFI'" in raw:
+            m = re.search(r"Item #(\d+)\s+'CLS_AB_HIFI'", raw)
+            self._hph_mode_target = ("CLS_AB_HIFI", m.group(1) if m else "6")
+        else:
+            self._hph_mode_target = ("CLS_AB_LOHIFI", "8")
+        return self._hph_mode_target
+
+    def enforce_usb_hearing_protection(self, usb_sink: str | None, twin_active: bool) -> None:
+        if not usb_sink or self.usb_vol_raw <= 0:
+            return
+        if self.usb_match and self.usb_match not in usb_sink:
+            return
+        pw_raw = self.get_sink_pw_vol_raw(usb_sink)
+        if pw_raw is not None:
+            if pw_raw > self.usb_vol_raw or (twin_active and abs(pw_raw - self.usb_vol_raw) > 50):
+                self.pactl("set-sink-volume", usb_sink, str(self.usb_vol_raw))
+
+    def enforce_wcd_hearing_protection(self, nmap: dict[str, str], twin_active: bool) -> None:
+        # 1. Hard ALSA clamp: HPHL/HPHR <= 20 (0.0 dB analog, NEVER +6.0 dB analog boost)
+        clamped = False
+        for ctrl in ("HPHL Volume", "HPHR Volume"):
+            cur = self.cget(nmap, ctrl)
+            try:
+                if cur is not None and int(cur) > MAX_SAFE_HPH:
+                    self.cset(nmap, ctrl, str(MAX_SAFE_HPH))
+                    clamped = True
+            except ValueError:
+                pass
+
+        # 2. Clamp PipeWire Headphones sink <= 52057 (-6.00 dB = HPH 20).
+        #    When TwinDSP virtual sink is active, pin Headphones to exact 52057 so V_fs stays calibrated.
+        pw_raw = self.get_sink_pw_vol_raw(WCD_SINK)
+        if pw_raw is not None:
+            if clamped or pw_raw > SAFE_PW_VOL_RAW or (twin_active and abs(pw_raw - SAFE_PW_VOL_RAW) > 50):
+                self.pactl("set-sink-volume", WCD_SINK, str(SAFE_PW_VOL_RAW))
+
+    def apply_wcd_hifi_safe(self, twin_active: bool) -> None:
+        """
+        Apply ONLY runtime-safe Hi-Fi controls and hearing-protection ceilings.
+        Deliberately avoids toggling SoundWire DP / HPH / RDAC / HPH PCM switches!
+        """
+        try:
+            nmap = self.get_controls()
+        except Exception:
+            return
+
+        mode = read_gain_mode(self.mode_file)
+        rx_cap = str(GAIN_MODES[mode]["rx"])
+        hph_mode_name, hph_mode_idx = self.resolve_hph_mode_target(nmap)
+
+        desired = [
+            ("DSD_L Switch", "0", "off"),
+            ("DSD_R Switch", "0", "off"),
+            ("RX_HPH PWR Mode", "LOHIFI", "1"),
+            ("HPHL_COMP Switch", "0", "off"),
+            ("HPHR_COMP Switch", "0", "off"),
+            ("RX_COMP1 Switch", "0", "off"),
+            ("RX_COMP2 Switch", "0", "off"),
+            ("CLSH Switch", "0", "off"),
+            ("RX HPH Mode", hph_mode_name, hph_mode_idx),
+            ("RX_RX0 Digital Volume", rx_cap, rx_cap),
+            ("RX_RX1 Digital Volume", rx_cap, rx_cap),
+        ]
+        for name, set_val, expect in desired:
+            cur = self.cget(nmap, name)
+            if cur is not None and cur != expect:
+                self.cset(nmap, name, set_val)
+
+        self.enforce_wcd_hearing_protection(nmap, twin_active)
+
+    def switch_pipewire_profile(self, headphones_on: bool, set_default_vol: bool = True) -> None:
+        sinks = self.list_pw_sinks()
+        usb_sink = self.get_usb_dac_sink(sinks)
+        twin_active = self.twin_sink in sinks
+        prof = "HiFi (Headphones, Mic1, Speaker)" if headphones_on else "HiFi (DisplayPort, Mic1, Speaker)"
+        self.pactl("set-card-profile", ALSA_CARD_NODE, prof)
+        if usb_sink:
+            time.sleep(0.4)
+            self.pactl("set-default-sink", self.twin_sink if twin_active else usb_sink)
+            return
+        if not headphones_on:
+            time.sleep(0.5)
+            self.pactl("set-default-sink", SPK_SINK)
+        else:
+            time.sleep(0.7)
+            if twin_active:
+                self.pactl("set-sink-volume", WCD_SINK, str(SAFE_PW_VOL_RAW))
+                self.pactl("set-default-sink", self.twin_sink)
+                if set_default_vol:
+                    self.pactl("set-sink-volume", self.twin_sink, "55%")
+            else:
+                self.pactl("set-default-sink", WCD_SINK)
+                if set_default_vol:
+                    self.pactl("set-sink-volume", WCD_SINK, "55%")
+
+    def print_status(self) -> int:
+        mode = read_gain_mode(self.mode_file)
+        cfg = GAIN_MODES[mode]
+        print(f"Audio user       : {self.audio_user or '<undetected>'} (uid={self.audio_uid})")
+        print(f"Gain mode file   : {self.mode_file} -> {mode} ({cfg['label']}, RX={cfg['rx']}, {cfg['vrms_32ohm']} Vrms @ 32 Ohm)")
+        print(f"USB-Audio card   : {'present' if self.has_usb_audio_card() else 'none'}")
+        for addr in FSA4480_ADDRS:
+            try:
+                fd = os.open(self.i2c_bus, os.O_RDONLY)
+                fcntl.ioctl(fd, I2C_SLAVE_FORCE, addr)
+                os.write(fd, bytes([FSA4480_REG_SWITCH_ENABLE]))
+                r04 = os.read(fd, 1)[0]
+                os.write(fd, bytes([FSA4480_REG_SWITCH_SELECT]))
+                r05 = os.read(fd, 1)[0]
+                os.close(fd)
+                state = "ANALOG_AUDIO" if (r05 & 0x18) == 0x00 else "USB_DATA"
+                print(f"FSA4480 @0x{addr:02x}   : reg0x04=0x{r04:02x} reg0x05=0x{r05:02x} ({state})")
+            except OSError as exc:
+                print(f"FSA4480 @0x{addr:02x}   : unavailable ({exc.strerror})")
+        try:
+            nmap = self.get_controls()
+            for ctrl in (
+                "RX HPH Mode",
+                "RX_HPH PWR Mode",
+                "CLSH Switch",
+                "HPHL_COMP Switch",
+                "HPHR_COMP Switch",
+                "RX_RX0 Digital Volume",
+                "RX_RX1 Digital Volume",
+                "HPHL Volume",
+                "HPHR Volume",
+            ):
+                val = self.cget(nmap, ctrl)
+                if val is not None:
+                    print(f"ALSA {ctrl:<22s}: {val}")
+        except Exception as exc:
+            print(f"ALSA controls    : unavailable ({exc})")
+        return 0
+
+    def run(self, poll_interval: float = 1.5, once: bool = False) -> int:
+        prev_active: int | None = None
+        prev_usb = False
+        mode = read_gain_mode(self.mode_file)
+        print(
+            f"[y700-hifi] started (mode={mode}, RX={GAIN_MODES[mode]['rx']}, HPH<={MAX_SAFE_HPH}, "
+            f"user={self.audio_user or 'auto'}, dry_run={self.dry_run})",
+            flush=True,
+        )
+
+        while not _STOP_REQUESTED:
+            if not os.path.exists("/proc/asound/card0"):
+                if once:
+                    return 0
+                time.sleep(1.0)
+                continue
+
+            active = self.fix_fsa4480()
+            sinks = self.list_pw_sinks()
+            twin_active = self.twin_sink in sinks
+            usb_present = self.has_usb_audio_card()
+
+            if usb_present != prev_usb:
+                prev_usb = usb_present
+                if not once:
+                    time.sleep(0.6)
+                sinks = self.list_pw_sinks()
+                twin_active = self.twin_sink in sinks
+                if usb_present:
+                    usb_sink = self.get_usb_dac_sink(sinks)
+                    if usb_sink:
+                        print(f"[y700-hifi] USB DAC attached -> {usb_sink}", flush=True)
+                        self.enforce_usb_hearing_protection(usb_sink, twin_active)
+                        self.pactl("set-default-sink", self.twin_sink if twin_active else usb_sink)
+                else:
+                    print("[y700-hifi] USB DAC removed -> restoring onboard sink", flush=True)
+                    if active is not None:
+                        self.pactl("set-default-sink", self.twin_sink if twin_active else WCD_SINK)
+                    else:
+                        self.pactl("set-default-sink", SPK_SINK)
+            elif usb_present:
+                usb_sink = self.get_usb_dac_sink(sinks)
+                self.enforce_usb_hearing_protection(usb_sink, twin_active)
+
+            if active != prev_active:
+                prev_active = active
+                if active is not None:
+                    cur_mode = read_gain_mode(self.mode_file)
+                    print(
+                        f"[y700-hifi] Analog headphones on FSA4480 @0x{active:02x} -> "
+                        f"WCD9395 Hi-Fi ({cur_mode}, RX={GAIN_MODES[cur_mode]['rx']}, HPH<={MAX_SAFE_HPH})",
+                        flush=True,
+                    )
+                    if not once:
+                        self.switch_pipewire_profile(True, set_default_vol=True)
+                        time.sleep(0.3)
+                    self.apply_wcd_hifi_safe(twin_active=twin_active)
+                else:
+                    print("[y700-hifi] Analog headphones removed -> switching to Speakers", flush=True)
+                    if not once:
+                        self.switch_pipewire_profile(False, set_default_vol=False)
+            elif active is not None:
+                self.apply_wcd_hifi_safe(twin_active=twin_active)
+
+            if once:
+                return 0
+            time.sleep(poll_interval)
+        return 0
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(
+        description="Lenovo Legion Y700 Gen 3 WCD9395 + FSA4480 Hi-Fi & Hearing-Protection Daemon"
+    )
+    ap.add_argument("--user", default=None, help="PipeWire desktop username (default: Y700_AUDIO_USER or auto)")
+    ap.add_argument("--uid", type=int, default=None, help="PipeWire desktop UID (default: Y700_AUDIO_UID or auto)")
+    ap.add_argument(
+        "--mode-file",
+        default=os.environ.get("Y700_GAIN_MODE_FILE", DEFAULT_GAIN_MODE_FILE),
+        help=f"Gain ceiling mode file (default: {DEFAULT_GAIN_MODE_FILE})",
+    )
+    ap.add_argument("--alsa-card", default=os.environ.get("Y700_ALSA_CARD", "hw:0"), help="ALSA card (default: hw:0)")
+    ap.add_argument("--i2c-bus", default=os.environ.get("Y700_I2C_BUS", "/dev/i2c-2"), help="FSA4480 I2C bus")
+    ap.add_argument(
+        "--twin-sink",
+        default=os.environ.get("Y700_TWIN_SINK", DEFAULT_TWIN_SINK),
+        help=f"PipeWire TwinDSP virtual sink name (default: {DEFAULT_TWIN_SINK})",
+    )
+    ap.add_argument(
+        "--usb-vol-raw",
+        type=int,
+        default=int(os.environ.get("Y700_USB_DAC_VOL_RAW", "0") or "0"),
+        help="Optional PipeWire raw volume ceiling for matching USB DACs (0 = disabled)",
+    )
+    ap.add_argument(
+        "--usb-match",
+        default=os.environ.get("Y700_USB_DAC_MATCH", ""),
+        help="Optional USB DAC sink substring for --usb-vol-raw (e.g. FiiO_K3)",
+    )
+    ap.add_argument(
+        "--poll-interval",
+        type=float,
+        default=float(os.environ.get("Y700_POLL_INTERVAL", "1.5")),
+        help="Polling interval in seconds (default: 1.5)",
+    )
+    ap.add_argument("--once", action="store_true", help="Run a single reconciliation pass and exit")
+    ap.add_argument("--status", action="store_true", help="Read-only hardware & mixer status summary")
+    ap.add_argument("--dry-run", action="store_true", help="Log hardware writes without modifying registers/mixer")
+    return ap.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
+    args = parse_args(argv)
+    daemon = Y700AudioLabDaemon(
+        alsa_card=args.alsa_card,
+        i2c_bus=args.i2c_bus,
+        mode_file=Path(args.mode_file),
+        twin_sink=args.twin_sink,
+        audio_user=args.user,
+        audio_uid=args.uid,
+        usb_vol_raw=args.usb_vol_raw,
+        usb_match=args.usb_match,
+        dry_run=args.dry_run,
+    )
+    if args.status:
+        return daemon.print_status()
+    return daemon.run(poll_interval=args.poll_interval, once=args.once)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

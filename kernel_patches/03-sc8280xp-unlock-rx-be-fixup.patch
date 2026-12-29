@@ -1,0 +1,14 @@
+--- a/sound/soc/qcom/sc8280xp.c
++++ b/sound/soc/qcom/sc8280xp.c
+@@ -142,6 +142,11 @@
+ 					SNDRV_PCM_HW_PARAM_CHANNELS);
+ 	struct snd_mask *fmt = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
+ 
++	if (cpu_dai->id == RX_CODEC_DMA_RX_0) {
++		channels->min = 2;
++		channels->max = 2;
++		return 0;
++	}
+ 	rate->min = rate->max = 48000;
+ 	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
+ 	channels->min = 2;
