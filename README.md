@@ -234,7 +234,7 @@ python3 scripts/mems_c2c3_selfcal.py \
   --mic-vol 8 --out capture_192k_lin.wav
 ```
 
-> **Unit-variance note:** `calibration/y700_gen3_reference_mems_c2c3.json` records the author's specific Y700 Gen 3 tablet sample (`cal_mic_vol = 12`, `2003 Hz`). Silicon MEMS `c2`/`c3` varies modestly from unit to unit — use it as a quick baseline, and run the 3-distance self-calibration on your own tablet/phone whenever you need `< -95 dBc` repeatability.
+> **Unit-variance & v1.1 audit note:** `calibration/y700_gen3_reference_mems_c2c3.json` retains the original 3-distance Novak baseline verbatim (`cal_mic_vol = 12`, `2003 Hz`). Running `python3 scripts/mems_c2c3_selfcal.py --audit-cal calibration/y700_gen3_reference_mems_c2c3.json` flags the `ADC1 7 mm` standing-wave dip (`−20.3 dB`) and weak `c3` observability (`32.2 / 45.2 dB` below raw `H3` at `A_max ≈ −29 dBFS`). For high-SPL work (`A_max ≈ −13…−22 dBFS`), `calibration/y700_gen3_mems_split_candidate_v11.json` provides a 2-source mixed-products effective inverse validated on `MIC=8` holdout pairs (`−4.43 / −5.81 dB` cubic energy vs. old `+9.16 / +23.04 dB`, live `R RAW H2` predicted to **`0.03 dB`** at `−13.27 dBFS`). Always re-run self-calibration on your own unit with `--reject-dips --weight-mode amp` when capturing `4+` distances.
 
 ### 4. Real-Time `96 kHz` PipeWire LADSPA Filter-Chain (`5.05%` CPU)
 

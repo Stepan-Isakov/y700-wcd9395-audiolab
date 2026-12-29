@@ -39,5 +39,10 @@
     "mems_port_helmholtz_hz": [27600, 27800],
     "mems_port_helmholtz_q": [125, 170],
     "note": "Exclude 27.6-27.8 kHz shared chassis port resonance when detecting headphone diaphragm breakup poles."
+  },
+  "v1_1_audit_note": {
+    "date": "2026-12-29",
+    "summary": "Retained verbatim as the original 3-distance Novak 2003 Hz baseline. Audit via scripts/mems_c2c3_selfcal.py --audit-cal flagged two issues affecting c3 (not c2): (1) ADC1 7 mm dipped -20.3 dB (-48.78 dBFS vs -28.49 / -32.34 dBFS), and (2) at mic_vol=12 / A_max ~ -29 dBFS, the cubic term 0.25*|c3|*A_max^2 sits 32.2 dB (ADC3: -96.8 dBc) and 45.2 dB (ADC1: -110.3 dBc) below raw H3 (-64.5 / -65.2 dBc).",
+    "recommended_for_high_spl_v11": "calibration/y700_gen3_mems_split_candidate_v11.json"
   }
 }

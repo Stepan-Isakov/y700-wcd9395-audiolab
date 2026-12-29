@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.1.0",
+  "status": "effective_fixture_candidate",
+  "device": "Lenovo Legion Y700 Gen 3 (TB321FU, SM8650, Qualcomm WCD9395)",
+  "os_kernel": "Armada OS Linux 7.2.6",
+  "cal_mic_vol": 12,
+  "pga_step_db": 1.5,
+  "method": "two_source_mixed_products",
+  "disclaimer": "Effective inverse fitted on 8 ordered frequency pairs from two independent emitters across polarities (RX=78, MIC=12) in a fixed acoustic fixture. Mixed distortion may include minor channel coupling; kept alongside y700_gen3_reference_mems_c2c3.json rather than silently overwriting the 3-distance Novak baseline.",
+  "channel_mapping": {
+    "ch0": "ADC1 (AMIC1)",
+    "ch1": "ADC3 (AMIC4)"
+  },
+  "ADC1": {
+    "c2": 0.038436,
+    "c3": 0.003038
+  },
+  "ADC3": {
+    "c2": 0.039187,
+    "c3": 0.002731
+  },
+  "validation": {
+    "holdout_mic8_cubic_energy_delta_vs_raw_db": {
+      "v11_two_source": {
+        "ADC1": -4.43,
+        "ADC3": -5.81
+      },
+      "old_3dist_novak_ref": {
+        "ADC1": 9.16,
+        "ADC3": 23.04
+      }
+    },
+    "live_rx66_pipewire_check_4007hz": {
+      "R_ADC3_A1_dbfs": -13.27,
+      "R_raw_H2_measured_dbc": -41.39,
+      "R_predicted_0.5_c2_A_dbc": -41.42,
+      "R_H2_after_inverse_dbc": -87.42,
+      "L_ADC1_A1_dbfs": -20.69,
+      "L_raw_H2_measured_dbc": -48.57,
+      "L_H2_after_inverse_dbc": -74.17
+    }
+  }
+}
